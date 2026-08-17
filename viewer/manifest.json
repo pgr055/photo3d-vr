@@ -1,0 +1,8 @@
+{
+  "assets": [
+    {
+      "name": "avatar_demo",
+      "mesh": "../models/avatar_demo.glb"
+    }
+  ]
+}

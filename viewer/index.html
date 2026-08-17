@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>photo3d viewer</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #101418; color: #e8edf0;
+               font-family: system-ui, sans-serif; overflow: hidden; }
+  #hud { position: fixed; top: 10px; left: 10px; z-index: 10; display: flex; gap: 8px; }
+  #hud button, #hud select {
+    background: #1d2833; color: #e8edf0; border: 1px solid #35485a;
+    border-radius: 6px; padding: 8px 14px; font-size: 14px; cursor: pointer;
+  }
+  #hud button.active { background: #2f6b4f; border-color: #3f8f6a; }
+  #msg { position: fixed; bottom: 12px; left: 12px; z-index: 10; font-size: 13px; opacity: 0.8; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <select id="asset"></select>
+  <button id="meshBtn">Mesh</button>
+  <button id="splatBtn">Splat</button>
+</div>
+<div id="msg">loading manifest…</div>
+
+<script type="importmap">
+{ "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/",
+    "gaussian-splats-3d": "https://cdn.jsdelivr.net/npm/@mkkellogg/gaussian-splats-3d@0.4.7/build/gaussian-splats-3d.module.min.js"
+} }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+import * as GaussianSplats3D from 'gaussian-splats-3d';
+
+const msg = t => document.getElementById('msg').textContent = t;
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(window.devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x101418);
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.01, 100);
+camera.position.set(0, 1.4, 1.2);
+
+// Stand the object on a simple floor at a comfortable VR height.
+scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 2.6));
+const dir = new THREE.DirectionalLight(0xffffff, 2.0);
+dir.position.set(2, 4, 2);
+scene.add(dir);
+const grid = new THREE.GridHelper(4, 20, 0x35485a, 0x22303c);
+scene.add(grid);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 1.1, 0);
+controls.update();
+
+const pivot = new THREE.Group();       // mesh parent — sits on the "table"
+pivot.position.set(0, 1.1, 0);
+scene.add(pivot);
+
+let meshRoot = null;
+let splatViewer = null;
+let current = null;
+let mixer = null;
+const clock = new THREE.Clock();
+
+function isSkinned(root) {
+  let skinned = false;
+  root.traverse(o => { if (o.isSkinnedMesh) skinned = true; });
+  return skinned;
+}
+
+// Avaturn-style avatars share a standard skeleton: a separate animation clip
+// drives any of them once per-bone position tracks are dropped (keeping only
+// Hips.position and rotations preserves the avatar's own proportions).
+function filterAnimation(clip) {
+  clip.tracks = clip.tracks.filter(t =>
+    t.name.endsWith('Hips.position') || t.name.endsWith('.quaternion'));
+  return clip;
+}
+
+async function startAnimation(root, embedded) {
+  mixer = new THREE.AnimationMixer(root);
+  let clip = embedded && embedded.length ? embedded[0] : null;
+  if (!clip) {
+    try {
+      const anim = await new GLTFLoader().loadAsync('../animations/idle.glb');
+      if (anim.animations.length) clip = filterAnimation(anim.animations[0]);
+    } catch { /* no idle clip available — show the avatar in T-pose */ }
+  }
+  if (clip) mixer.clipAction(clip).play();
+}
+
+async function loadManifest() {
+  try {
+    const r = await fetch('manifest.json', { cache: 'no-store' });
+    return await r.json();
+  } catch { return { assets: [] }; }
+}
+
+function clearMesh() {
+  if (mixer) { mixer.stopAllAction(); mixer = null; }
+  if (meshRoot) { meshRoot.removeFromParent(); meshRoot = null; }
+}
+async function clearSplat() {
+  if (splatViewer) { await splatViewer.dispose(); splatViewer = null; }
+}
+
+function frameObject(obj, targetSize = 0.6) {
+  // Normalize whatever scale the capture produced to ~60 cm and center it.
+  const box = new THREE.Box3().setFromObject(obj);
+  const size = box.getSize(new THREE.Vector3()).length();
+  const center = box.getCenter(new THREE.Vector3());
+  const s = targetSize / (size || 1);
+  obj.scale.setScalar(s);
+  obj.position.sub(center.multiplyScalar(s));
+}
+
+async function showMesh(asset) {
+  await clearSplat(); clearMesh();
+  if (!asset.mesh) { msg('no mesh for this asset yet'); return; }
+  msg('loading mesh…');
+  const gltf = await new GLTFLoader().loadAsync(asset.mesh);
+  meshRoot = gltf.scene;
+  if (isSkinned(meshRoot)) {
+    // Avatar: real-world scale, standing on the floor.
+    scene.add(meshRoot);
+    controls.target.set(0, 1.0, 0);
+    camera.position.set(0.6, 1.5, 2.6);
+    controls.update();
+    await startAnimation(meshRoot, gltf.animations);
+    msg(asset.name + ' — avatar' + (mixer && mixer._actions.length ? ', animated' : ' (T-pose)'));
+  } else {
+    frameObject(meshRoot);
+    pivot.add(meshRoot);
+    msg(asset.name + ' — mesh');
+  }
+}
+
+async function showSplat(asset) {
+  clearMesh(); await clearSplat();
+  if (!asset.splat) { msg('no splat for this asset yet'); return; }
+  msg('loading splat…');
+  splatViewer = new GaussianSplats3D.DropInViewer({
+    gpuAcceleratedSort: false, sharedMemoryForWorkers: false,
+  });
+  await splatViewer.addSplatScene(asset.splat, {
+    showLoadingUI: false, position: [0, 1.1, 0],
+  });
+  scene.add(splatViewer);
+  msg(asset.name + ' — splat');
+}
+
+const sel = document.getElementById('asset');
+const meshBtn = document.getElementById('meshBtn');
+const splatBtn = document.getElementById('splatBtn');
+function setActive(btn) {
+  for (const b of [meshBtn, splatBtn]) b.classList.toggle('active', b === btn);
+}
+meshBtn.onclick = () => { setActive(meshBtn); showMesh(current).catch(e => msg(String(e))); };
+splatBtn.onclick = () => { setActive(splatBtn); showSplat(current).catch(e => msg(String(e))); };
+sel.onchange = () => { current = manifest.assets[sel.selectedIndex]; meshBtn.onclick(); };
+
+const manifest = await loadManifest();
+if (!manifest.assets.length) {
+  msg('no assets yet — run the pipeline, then regenerate manifest.json');
+} else {
+  for (const a of manifest.assets) {
+    const o = document.createElement('option');
+    o.textContent = a.name;
+    sel.appendChild(o);
+  }
+  current = manifest.assets[0];
+  meshBtn.onclick();
+}
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+renderer.setAnimationLoop(() => {
+  window.__ticks = (window.__ticks || 0) + 1;
+  const dt = clock.getDelta();
+  if (mixer) mixer.update(dt);
+  renderer.render(scene, camera);
+});
+// debug hooks for headless testing (rAF is suspended in hidden tabs, so
+// __step drives the mixer manually and reports a wrist bone's world position)
+window.__animTime = () => mixer
+  ? { time: mixer.time, actions: mixer._actions.length, ticks: window.__ticks }
+  : { time: -1, ticks: window.__ticks };
+window.__step = (dt) => {
+  if (mixer) mixer.update(dt);
+  renderer.render(scene, camera);
+  let probe = null;
+  if (meshRoot) meshRoot.traverse(o => {
+    if (!probe && o.isBone && /hand|wrist/i.test(o.name)) probe = o;
+  });
+  if (!probe) return { time: mixer ? mixer.time : -1, bone: null };
+  const p = new THREE.Vector3();
+  probe.getWorldPosition(p);
+  return { time: mixer.time, bone: probe.name, pos: [p.x, p.y, p.z].map(v => +v.toFixed(4)) };
+};
+</script>
+</body>
+</html>
